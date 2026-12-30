@@ -4,7 +4,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 GUARD="${REPO_ROOT}/scripts/check-run-lazy-load.sh"
-CI_WORKFLOW="${REPO_ROOT}/.github/workflows/ci.yml"
+CI_WORKFLOW="${REPO_ROOT}/ci/ci.yml"
 
 FIXTURE_DIR="$(mktemp -d)"
 trap 'rm -rf "$FIXTURE_DIR"' EXIT
