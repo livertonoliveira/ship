@@ -88,6 +88,64 @@ untouched "echo pnpm test"
 untouched "$(printf 'cat > run.md <<EOF\npnpm test\nEOF')" "$REPO" "a heredoc body that mentions the suite"
 untouched "bash $SCRIPT_DIR/../test-affected.sh --runner jest -- jest"
 
+# A shell script of the repository is read through, functions included.
+mkdir -p "$REPO/scripts" "$REPO/bin"
+cat > "$REPO/scripts/validate.sh" <<'SH'
+#!/usr/bin/env bash
+set -u
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+names=()
+run_step() {
+  local name="$1"; shift
+  if "$@"; then names+=("$name=ok"); else names+=("$name=red"); fi
+}
+run_step "lint" echo linted
+run_step "vitest" pnpm test
+if [ "${1:-}" = quick ]; then echo "it's quick"; else
+  run_step "e2e" pnpm exec playwright test \
+    -c e2e.config.ts --project="${P:-x}"
+fi
+echo "SUMMARY ${names[*]} from $0"
+SH
+printf '#!/bin/sh\necho lint only, no tests here\n' > "$REPO/scripts/lint.sh"
+printf '#!/bin/sh\nnpx jest "$@"\n' > "$REPO/scripts/jest.sh"
+chmod +x "$REPO"/scripts/*.sh
+printf '#!/usr/bin/env bash\necho "PNPM $*"\necho x >> "$COUNT"\nexit "${PNPM_RC:-0}"\n' > "$REPO/bin/pnpm"
+cp "$REPO/bin/pnpm" "$REPO/bin/npm"; chmod +x "$REPO"/bin/*
+sed 's|"lint":|"validate:all":"bash scripts/validate.sh","lint":|' "$REPO/package.json" > "$REPO/p.json" && mv "$REPO/p.json" "$REPO/package.json"
+
+swapped "pnpm validate:all" "test-affected.sh"
+swapped "bash scripts/validate.sh" "scripts/validate.sh"
+swapped "./scripts/validate.sh quick 2>&1 | tail -5" "" "scripts/validate.sh quick 2>&1 | tail -5"
+swapped "bash scripts/jest.sh" "--runner jest"
+untouched "bash scripts/jest.sh test/unit/a.test.ts"
+untouched "bash scripts/lint.sh"
+OUTSIDE="$(mktemp -d)"; cp "$REPO/scripts/validate.sh" "$OUTSIDE/v.sh"
+untouched "bash $OUTSIDE/v.sh" "$REPO" "a script outside the repository"
+rm -rf "$OUTSIDE"
+
+run_swapped() {
+  local new
+  new="$(guard "$1" | json_get .hookSpecificOutput.updatedInput.command)"
+  : > "$REPO/count"
+  (cd "$REPO" && COUNT="$REPO/count" PATH="$REPO/bin:$PATH" PNPM_RC="${2:-0}" bash -c "$new" 2>&1) || true
+}
+for cmd in "pnpm validate:all" "bash scripts/validate.sh" "./scripts/validate.sh"; do
+  out="$(run_swapped "$cmd")"
+  if grep -qF 'linted' <<< "$out" && grep -qF 'SUMMARY lint=ok vitest=ok e2e=ok from' <<< "$out" \
+    && grep -qF 'run test:changed' <<< "$out" && [ "$(wc -l < "$REPO/count" | tr -d ' ')" = 1 ]; then
+    log_pass "the other steps run and the change is tested once: $cmd"
+  else
+    log_fail "the other steps run and the change is tested once: $cmd (got: $out)"
+  fi
+done
+out="$(run_swapped "bash scripts/validate.sh" 1)"
+if grep -qF 'vitest=red e2e=red' <<< "$out"; then
+  log_pass "a repeated layer carries the first result, never a false green"
+else
+  log_fail "a repeated layer carries the first result, never a false green (got: $out)"
+fi
+
 out="$(guard "pnpm test:unit && pnpm test")"
 new="$(json_get .hookSpecificOutput.updatedInput.command <<< "$out")"
 if [ "$(grep -o 'test-affected.sh' <<< "$new" | wc -l | tr -d ' ')" = 1 ]; then
