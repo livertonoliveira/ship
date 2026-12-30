@@ -15,7 +15,8 @@ set -euo pipefail
 # redirections, a pipe into tail) stays. A package script is read through, so
 # `validate` = lint + test keeps its lint, and so is a shell script of the
 # repository, whose other steps run as written. What names files, a pattern or a
-# "changed" flag is left alone. No permission decision is made here: the
+# "changed" flag is left alone, unless the words given as a pattern reach more
+# than WORD_LIMIT test files together. No permission decision is made here: the
 # rewritten command goes through the same approval the original would.
 #
 # A session with no run in progress is never touched, and neither is what the
@@ -24,6 +25,7 @@ set -euo pipefail
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ACTIVE_MINUTES=180
+WORD_LIMIT=20
 NL=$'\036'
 TAB=$'\037'
 
@@ -157,35 +159,99 @@ workspace_dir() {
   done <<< "$(git -C "$top" ls-files 'package.json' '*/package.json')"
 }
 
-# Does this argument list name what to run? Files, a pattern, a "changed" flag,
-# or a request that runs no test. A folder and a glob do not: they are the suite.
-names_its_tests() {
-  local dir="$1" a prev="" v
+# The folders playwright takes its tests from, one per line: every testDir of its
+# config, or the config's own folder. Nothing when a testDir is not a literal.
+playwright_dirs() {
+  local dir="$1" config="" prev="" a base dirs
   shift
   for a in "$@"; do
+    case "$prev" in -c|--config) config="$a" ;; esac
+    case "$a" in --config=*) config="${a#*=}" ;; esac
+    prev="$a"
+  done
+  config="$(abs_dir "$dir" "${config:-.}")"
+  if [ -d "$config" ]; then
+    for a in ts js mts mjs cts cjs; do
+      if [ -f "$config/playwright.config.$a" ]; then config="$config/playwright.config.$a"; break; fi
+    done
+  fi
+  [ -f "$config" ] || return 0
+  base="$(cd "$(dirname "$config")" && pwd -P)"
+  dirs="$(sed -nE "s/.*testDir[[:space:]]*:[[:space:]]*['\"]([^'\"]+)['\"].*/\1/p" "$config")"
+  if [ -z "$dirs" ]; then
+    grep -q testDir "$config" || printf '%s\n' "$base"
+    return 0
+  fi
+  [ "$(grep -c testDir "$config")" -eq "$(grep -c . <<< "$dirs")" ] || return 0
+  while IFS= read -r a; do abs_dir "$base" "${a#./}"; printf '\n'; done <<< "$dirs"
+}
+
+# How many test files the given words reach, for a runner that takes a word as a
+# piece of the path. jest and playwright match it, as a regex, against the
+# absolute path. PW_DIRS holds the folders of playwright.
+PW_DIRS=""
+word_reach() {
+  local dir="$1" runner="$2" prefix="" mode=-F files words d
+  local -a only=()
+  shift 2
+  if [ "$runner" = playwright ]; then
+    while IFS= read -r d; do only+=("$d"); done <<< "$PW_DIRS"
+  fi
+  case "$runner" in jest|playwright) prefix="$(cd "$dir" && pwd -P)/"; mode=-E ;; esac
+  files="$(git -C "$dir" ls-files --cached --others --exclude-standard -- ${only[@]+"${only[@]}"} 2>/dev/null | { grep -E "$TEST_FILE_RE" || true; } | LC_ALL=C sort -u)"
+  [ -n "$files" ] || { printf 0; return 0; }
+  words="$(printf '%s\n' "$@")"
+  [ -z "$prefix" ] || files="$(P="$prefix" awk '{ print ENVIRON["P"] $0 }' <<< "$files")"
+  grep -ci "$mode" -e "$words" <<< "$files" 2>/dev/null || true
+}
+
+# names_its_tests <dir> <runner> <args...>
+# Does this argument list name what to run? Files, a pattern, a "changed" flag,
+# or a request that runs no test. A folder and a glob do not: they are the suite,
+# and so are words that reach too many files: NAMED_AT then holds the positions
+# of what was named, for the caller to drop.
+NAMED_AT=" "
+names_its_tests() {
+  local dir="$1" runner="$2" a prev="" v at=-1 named=" "
+  local -a pats=()
+  shift 2
+  NAMED_AT=" "
+  for a in "$@"; do
+    at=$((at + 1))
     case "$a" in
       --changedSince*|--changed|--changed=*|--onlyChanged|-o|--findRelatedTests|--onlyFailures|--lf|--last-failed|--only-failures|--next-failure|--only-changed*|--affected|related|\
       --tests|--tests=*|-Dtest=*|-Dit.test=*|--filter|--filter=*|-only-testing*|--spec=*|--package|-p=*|\
       --help|-h|--version|--listTests|--list|--list-tests|--collect-only|--co|--showConfig|--show-config|--clearCache|--init|list) return 0 ;;
       --testPathPattern=*|--testPathPatterns=*)
-        v="${a#*=}"; [ -n "$v" ] && [ ! -d "$dir/$v" ] && return 0 ;;
+        v="${a#*=}"
+        if [ -n "$v" ] && [ ! -d "$dir/$v" ]; then pats+=("$v"); named="$named$at "; fi ;;
       --|-*) prev="$a"; continue ;;
       '$@'|'$*') [ "$SCRIPT_BARE" -eq 1 ] && continue; return 0 ;;
       *'*'*|*...) ;;
       *)
         v="${a%%::*}"; v="$(sed -E 's/(:[0-9]+)+$//' <<< "$v")"
-        if [ -d "$dir/$v" ]; then :
+        if [ -d "$dir/$v" ]; then prev="$a"; continue
         elif [ -f "$dir/$v" ] || [ -f "$v" ]; then
-          case "$prev" in -c|--config|--rootDir|-r|--require|--import|--setupFiles*|--env|--project|--outputFile*|--output|--reporter*|-R|--tsconfig|--loader|-C) ;; *) return 0 ;; esac
+          case "$prev" in -c|--config|--rootDir|-r|--require|--import|--setupFiles*|--env|--project|--outputFile*|--output|--reporter*|-R|--tsconfig|--loader|-C) ;; *) named="$named$at " ;; esac
         else
           case "$prev" in
-            ""|--|-i|--runInBand|--ci|--coverage|--no-coverage|--verbose|--silent|--bail|-b|--run|--no-cache|--passWithNoTests|-u|-q|-v|-vv|-x|-s|--forceExit|--detectOpenHandles|--testPathPattern|--testPathPatterns|--spec|-race|--release|--*=*) return 0 ;;
+            ""|--|-i|--runInBand|--ci|--coverage|--no-coverage|--verbose|--silent|--bail|-b|--run|--no-cache|--passWithNoTests|-u|-q|-v|-vv|-x|-s|--forceExit|--detectOpenHandles|--testPathPattern|--testPathPatterns|--spec|-race|--release|--*=*) pats+=("$v"); named="$named$at " ;;
           esac
-        fi ;;
+        fi
+        # A value ends here: the next word stands on its own.
+        prev=""; continue ;;
     esac
     prev="$a"
   done
-  return 1
+  [ "$named" != " " ] || return 1
+  case "$runner" in
+    jest|vitest|bun|playwright)
+      if [ "${#pats[@]}" -gt 0 ] && [ "$(word_reach "$dir" "$runner" "${pats[@]}")" -gt "$WORD_LIMIT" ]; then
+        NAMED_AT="$named"
+        return 1
+      fi ;;
+  esac
+  return 0
 }
 
 REPLACED_DIRS=""
@@ -439,7 +505,7 @@ segment() {
   fi
 
   # The arguments, with redirections set apart: they survive the replacement.
-  local -a args=() kept=()
+  local -a args=() kept=() kept_at=()
   local redirs="" raw
   for ((j = i; j < n; j++)); do
     raw="${text:S[j]:E[j]-S[j]}"
@@ -452,23 +518,37 @@ segment() {
     fi
     args+=("${W[j]}")
     case "$raw" in
-      run|watch|dev) [ "$runner" = vitest ] && { [ "$raw" = run ] && kept+=("$raw"); continue; } ;;
-      --coverage*|--cov|--cov=*|--watch|--watchAll*) continue ;;
+      run|watch|dev) [ "$runner" = vitest ] && { [ "$raw" = run ] && { kept+=("$raw"); kept_at+=(-1); }; continue; } ;;
+      --coverage*|--cov|--cov=*|--watch|--watchAll*|--testPathPattern*) continue ;;
       --) continue ;;
     esac
     if [ "${raw:0:1}" != - ] && { [ -d "$dir/${W[j]}" ] || [[ "${W[j]}" == *'*'* ]] || [[ "${W[j]}" == *... ]]; }; then
-      case "${W[j-1]}" in --rootDir|-C|--config|-c|--project) kept+=("$raw") ;; esac
+      case "${W[j-1]}" in --rootDir|-C|--config|-c|--project) kept+=("$raw"); kept_at+=(-1) ;; esac
       continue
     fi
-    kept+=("$raw")
+    kept+=("$raw"); kept_at+=($((${#args[@]} - 1)))
   done
   [ "$dyn" = 1 ] && return 0
 
   local -a probe=()
   for w in ${args[@]+"${args[@]}"}; do
-    case "$runner:$w" in vitest:run|vitest:watch|vitest:dev) continue ;; esac
+    case "$runner:$w" in vitest:run|vitest:watch|vitest:dev) w=--run ;; esac
     probe+=("$w")
   done
+  # A package script takes its words the way the runner in its body does.
+  local reads="$runner"
+  local -a from_body=()
+  if [ -n "$script" ] && [ "$all" -eq 0 ]; then
+    case " $(package_script "$dir" "$script") " in
+      *[\ /]vitest\ *) reads=vitest ;;
+      *[\ /]jest\ *) reads=jest ;;
+      *[\ /]playwright\ test\ *) reads=playwright; read -r -a from_body <<< "$(package_script "$dir" "$script")" ;;
+    esac
+  fi
+  if [ "$reads" = playwright ]; then
+    PW_DIRS="$(playwright_dirs "$dir" ${from_body[@]+"${from_body[@]}"} ${args[@]+"${args[@]}"})"
+    [ -n "$PW_DIRS" ] || reads=unknown
+  fi
   case "$runner" in
     go)
       local broad=0
@@ -480,8 +560,8 @@ segment() {
       done ;;
     cargo)
       for w in ${probe[@]+"${probe[@]}"}; do case "$w" in -p|--package|--package=*|--test|--test=*|--no-run|--help) return 0 ;; esac; done
-      names_its_tests "$dir" ${probe[@]+"${probe[@]}"} && return 0 ;;
-    *) names_its_tests "$dir" ${probe[@]+"${probe[@]}"} && return 0 ;;
+      names_its_tests "$dir" "$runner" ${probe[@]+"${probe[@]}"} && return 0 ;;
+    *) names_its_tests "$dir" "$reads" ${probe[@]+"${probe[@]}"} && return 0 ;;
   esac
 
   local call body="" rc=0
@@ -526,7 +606,9 @@ segment() {
       *)
         call="$call --runner $runner --"
         for ((j = from; j < i; j++)); do call="$call ${text:S[j]:E[j]-S[j]}"; done
-        for w in ${kept[@]+"${kept[@]}"}; do call="$call $w"; done ;;
+        for ((j = 0; j < ${#kept[@]}; j++)); do
+          case "$NAMED_AT" in *" ${kept_at[j]} "*) ;; *) call="$call ${kept[j]}" ;; esac
+        done ;;
     esac
   fi
 
