@@ -18,6 +18,10 @@ set -euo pipefail
 # The change is everything since the merge base, committed or not. The base
 # commit is exported as SHIP_BASE_REF.
 #
+# SHIP_SCRIPT_RUN (set by the guard around a project script) names one execution
+# of that script: the project's own answer runs once in it, and a repeat gets the
+# result of the first.
+#
 # Exit: the runner's own code · 0 nothing to test · 5 no way to narrow this runner
 # ---------------------------------------------------------------------------
 
@@ -93,16 +97,31 @@ while :; do
 done
 export PATH
 
+# answer <command...> — the project's own answer, once per script execution.
+answer() {
+  local seen rc=0
+  [ -n "${SHIP_SCRIPT_RUN:-}" ] || exec "$@"
+  seen="${TMPDIR:-/tmp}/ship-answer-$SHIP_SCRIPT_RUN-$(cksum <<< "$here" | sed 's/ .*//')"
+  if [ -s "$seen" ]; then
+    rc="$(cat "$seen")"
+    say "not run again — this script already ran the tests of the change in $here (exit $rc)."
+    exit "$rc"
+  fi
+  "$@" || rc=$?
+  printf '%s\n' "$rc" > "$seen"
+  exit "$rc"
+}
+
 say() { printf 'Ship: %s\n' "$1"; }
 
 if [ -f package.json ] && [ -n "$(json_get '.scripts.test:changed' package.json)" ]; then
   say "whole-suite command replaced — running this project's test:changed (base ${SHIP_BASE_REF:0:10}). The full suite is the user's own run."
-  exec "$(package_manager)" run test:changed
+  answer "$(package_manager)" run test:changed
 fi
 declared="$(config_field 'Test Changed')"
 if [ -n "$declared" ] && { [ "$here" = "$(cd "$root" && pwd -P)" ] || [ "$workspaces" -eq 1 ]; }; then
   say "whole-suite command replaced — running the configured Test Changed command (base ${SHIP_BASE_REF:0:10}). The full suite is the user's own run."
-  exec bash -c "$declared"
+  answer bash -c "$declared"
 fi
 
 changed="$(changed_files)"
@@ -154,9 +173,9 @@ affected_tests() {
   [ -n "$tests" ] || return 0
   stems="$(while IFS= read -r f; do
       grep -qE "$TEST_FILE_RE" <<< "$f" && continue
-      case "$f" in *.md|*.txt|*.lock|*lock.json|*lock.yaml|*.png|*.jpg|*.svg) continue ;; esac
+      case "$f" in (*.md|*.txt|*.lock|*lock.json|*lock.yaml|*.png|*.jpg|*.svg) continue ;; esac
       b="${f##*/}"; s="${b%%.*}"
-      case "$s" in index|main|mod|lib|__init__|"") s="$(basename "$(dirname "$f")")" ;; esac
+      case "$s" in (index|main|mod|lib|__init__|"") s="$(basename "$(dirname "$f")")" ;; esac
       [ "${#s}" -ge 3 ] || continue
       printf '%s\n' "$s"
       awk -v s="$s" 'BEGIN { n = split(s, w, /[_-]/); if (n > 1 || s ~ /^[a-z]/) { for (i = 1; i <= n; i++) o = o toupper(substr(w[i], 1, 1)) substr(w[i], 2); print o } }'

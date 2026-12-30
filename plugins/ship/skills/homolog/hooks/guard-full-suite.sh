@@ -13,7 +13,8 @@ set -euo pipefail
 #
 # Only the test part of a command is replaced; what surrounds it (cd, typecheck,
 # redirections, a pipe into tail) stays. A package script is read through, so
-# `validate` = lint + test keeps its lint. What names files, a pattern or a
+# `validate` = lint + test keeps its lint, and so is a shell script of the
+# repository, whose other steps run as written. What names files, a pattern or a
 # "changed" flag is left alone. No permission decision is made here: the
 # rewritten command goes through the same approval the original would.
 #
@@ -44,6 +45,7 @@ run_in_progress() {
   done
   return 1
 }
+in_active_run() { [ "$ACTIVE" -eq 1 ] || run_in_progress "$(toplevel "$1")"; }
 toplevel() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || true; }
 
 ACTIVE=0
@@ -126,7 +128,8 @@ END {
   flush_s(0); flush_x()
 }'
 
-quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+# The replacement sits in a variable: bash 3.2 keeps its backslashes otherwise.
+quote() { local q="'\\''"; printf "'%s'" "${1//\'/$q}"; }
 
 abs_dir() {
   case "$2" in
@@ -167,6 +170,7 @@ names_its_tests() {
       --testPathPattern=*|--testPathPatterns=*)
         v="${a#*=}"; [ -n "$v" ] && [ ! -d "$dir/$v" ] && return 0 ;;
       --|-*) prev="$a"; continue ;;
+      '$@'|'$*') [ "$SCRIPT_BARE" -eq 1 ] && continue; return 0 ;;
       *'*'*|*...) ;;
       *)
         v="${a%%::*}"; v="$(sed -E 's/(:[0-9]+)+$//' <<< "$v")"
@@ -185,8 +189,41 @@ names_its_tests() {
 }
 
 REPLACED_DIRS=""
+IN_SCRIPT=0
+SCRIPT_BARE=0
+SCRIPT_FUNCS=" "
 RESULT=""
 REASON=""
+
+# script_file <dir> <file> <argument count> <depth> → RESULT, the text to run in
+# place of the file; same codes as rewrite. Only a script of the repository is
+# read: Ship's own scripts and what lives outside it are not the project's suite.
+script_file() {
+  local dir="$1" file="$2" nargs="$3" depth="$4" top path body rc=0
+  path="$(abs_dir "$dir" "$file")"
+  [ "$depth" -lt 6 ] && [ -f "$path" ] || return 0
+  path="$(cd "$(dirname "$path")" && pwd -P)/${path##*/}"
+  top="$(toplevel "$dir")"
+  [ -n "$top" ] || return 0
+  case "$path" in "$HOOK_DIR"/*) return 0 ;; "$(cd "$top" && pwd -P)"/*) ;; *) return 0 ;; esac
+  [ "$(wc -c < "$path")" -le 60000 ] || return 0
+  grep -qiE 'test|spec|jest|mocha|ava|tox|nox|bats|pest|cypress|check|verify' "$path" || return 0
+  bash -n "$path" 2>/dev/null || return 0
+  body="$(cat "$path")"
+
+  local IN_SCRIPT=1 SCRIPT_BARE=0 SCRIPT_FUNCS
+  SCRIPT_FUNCS=" $(sed -nE 's/^[[:space:]]*(function[[:space:]]+)?([A-Za-z_][A-Za-z0-9_-]*)[[:space:]]*\(\).*/\2/p; s/^[[:space:]]*function[[:space:]]+([A-Za-z_][A-Za-z0-9_-]*)[[:space:]]*\{.*/\1/p' <<< "$body" | tr '\n' ' ')"
+  [ "$nargs" -eq 0 ] && [ "$SCRIPT_FUNCS" = " " ] && SCRIPT_BARE=1
+  rewrite "$dir" "$body" $((depth + 1)) || rc=$?
+  [ "$rc" -eq 1 ] || return "$rc"
+  body="${RESULT//$NL/$'\n'}"; body="${body//$TAB/$'\t'}"
+  # Under -c the script's own path is $0 and BASH_SOURCE is empty.
+  body="$(sed -E 's/\$\{BASH_SOURCE(\[0\])?([^A-Za-z0-9_[])/${0\2/g; s/\$BASH_SOURCE/$0/g' <<< "$body")"
+  body=": \"\${SHIP_SCRIPT_RUN:=\$\$-\$(date +%s)}\"; export SHIP_SCRIPT_RUN; $body"
+  bash -n <<< "$body" 2>/dev/null || return 0
+  RESULT="$body"
+  return 1
+}
 
 # rewrite <dir> <command> <depth> → RESULT; 0 unchanged · 1 rewritten · 2 cannot be rewritten
 rewrite() {
@@ -254,9 +291,10 @@ segment() {
       fi
       return 0 ;;
     bash|sh|zsh)
-      for ((j = i + 1; j + 1 < n; j++)); do
+      for ((j = i + 1; j < n; j++)); do
         case "${W[j]}" in
           -*c)
+            [ $((j + 1)) -lt "$n" ] || return 0
             w="${W[j+1]//$NL/$'\n'}"
             local rc=0
             [ "$depth" -lt 6 ] || return 0
@@ -265,10 +303,47 @@ segment() {
             RESULT="${text:0:S[j+1]}$(quote "${RESULT//$NL/$'\n'}")${text:E[j+1]}"
             return 1 ;;
           -*) ;;
-          *) break ;;
+          *)
+            local rc=0
+            script_file "$dir" "${W[j]}" $((n - j - 1 + dyn)) "$depth" || rc=$?
+            [ "$rc" -eq 1 ] || return "$rc"
+            RESULT="${text:0:S[j]}-c $(quote "$RESULT") ${text:S[j]}"
+            in_active_run "$dir" || return 0
+            return 1 ;;
         esac
       done ;;
+    */*)
+      w="$(abs_dir "$dir" "${W[i]}")"
+      if [ -f "$w" ]; then
+        h="$(LC_ALL=C sed -nE '1s/^#![^ ]*[\/ ](bash|sh|zsh)( .*)?$/\1/p' "$w" 2>/dev/null || true)"
+        if [ -n "$h" ]; then
+          local rc=0
+          script_file "$dir" "${W[i]}" $((n - i - 1 + dyn)) "$depth" || rc=$?
+          [ "$rc" -ne 2 ] || return 2
+          if [ "$rc" -eq 1 ]; then
+            RESULT="${text:0:S[i]}$h -c $(quote "$RESULT") ${text:S[i]}"
+            in_active_run "$dir" || return 0
+            return 1
+          fi
+        fi
+      fi ;;
   esac
+
+  # A function of the script that is handed a command: step "unit" pnpm test.
+  if [ "$IN_SCRIPT" -eq 1 ] && [[ "$SCRIPT_FUNCS" == *" ${W[i]} "* ]]; then
+    [ "$dyn" = 0 ] && [ "$depth" -lt 6 ] || return 0
+    for ((j = i + 1; j < n; j++)); do
+      [ "${text:S[j]:E[j]-S[j]}" = "${W[j]}" ] || continue
+      local rc=0
+      w="${text:S[j]}"; w="${w//$NL/$'\n'}"
+      rewrite "$SEG_DIR" "${w//$TAB/$'\t'}" $((depth + 1)) || rc=$?
+      SEG_DIR="$dir"
+      [ "$rc" -eq 0 ] && continue
+      [ "$rc" -eq 1 ] && RESULT="${text:0:S[j]}$RESULT"
+      return "$rc"
+    done
+    return 0
+  fi
 
   # Launchers and package managers, down to a runner or a package script.
   while [ "$i" -lt "$n" ]; do
@@ -456,12 +531,12 @@ segment() {
   fi
 
   # A project with its own test:changed answers once, however many layers were asked.
-  if [ -n "$(package_script "$dir" test:changed)" ]; then
+  # Inside a script only the run knows which branch is taken: test-affected.sh
+  # answers the repeats there.
+  if [ "$IN_SCRIPT" -eq 0 ] && [ -n "$(package_script "$dir" test:changed)" ]; then
     case "$REPLACED_DIRS" in *"|$dir|"*) call=":" ;; *) REPLACED_DIRS="$REPLACED_DIRS|$dir|" ;; esac
   fi
-  if [ "$ACTIVE" -eq 0 ]; then
-    run_in_progress "$(toplevel "$dir")" || return 0
-  fi
+  in_active_run "$dir" || return 0
   RESULT="${text:0:S[from]}$call$redirs "
   return 1
 }
