@@ -25,8 +25,6 @@ set -euo pipefail
 # Exit: the runner's own code · 0 nothing to test · 5 no way to narrow this runner
 # ---------------------------------------------------------------------------
 
-TEST_FILE_RE='([._-](test|spec|e2e-spec|e2e|cy)\.[A-Za-z]+$|(^|/)test_[^/]+\.py$|(Test|Tests|Spec)\.(php|java|kt|scala|cs|swift|groovy)$|(^|/)__tests__/.*\.[cm]?[jt]sx?$|\.bats$)'
-
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-affected.sh"
 dir="." workspaces=0 runner=""
 while [ $# -gt 0 ]; do
@@ -221,6 +219,7 @@ while IFS= read -r f; do files+=("$f"); done <<< "$selected"
 announce "$runner runs ${#files[@]} affected target(s): $(printf '%s\n' "$selected" | sed -n 1,20p | tr '\n' ' ')"
 case "$runner" in
   cypress) exec "$@" --spec "$(paste -sd, - <<< "$selected")" ;;
+  playwright) exec "$@" --pass-with-no-tests "${files[@]}" ;;
   phpunit)
     rc=0
     for f in "${files[@]}"; do "$@" "$f" < /dev/null || rc=$?; done

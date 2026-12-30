@@ -317,3 +317,7 @@ spec_file_rows() {
     }
   ' 2>/dev/null | sort -u || true
 }
+
+# What a test file is called, across stacks (extended regex over a path).
+# shellcheck disable=SC2034
+TEST_FILE_RE='([._-](test|spec|e2e-spec|e2e|cy)\.[A-Za-z]+$|(^|/)test_[^/]+\.py$|(Test|Tests|Spec)\.(php|java|kt|scala|cs|swift|groovy)$|(^|/)__tests__/.*\.[cm]?[jt]sx?$|\.bats$)'
