@@ -219,6 +219,7 @@ while IFS= read -r f; do files+=("$f"); done <<< "$selected"
 announce "$runner runs ${#files[@]} affected target(s): $(printf '%s\n' "$selected" | sed -n 1,20p | tr '\n' ' ')"
 case "$runner" in
   cypress) exec "$@" --spec "$(paste -sd, - <<< "$selected")" ;;
+  playwright) exec "$@" --pass-with-no-tests "${files[@]}" ;;
   phpunit)
     rc=0
     for f in "${files[@]}"; do "$@" "$f" < /dev/null || rc=$?; done
