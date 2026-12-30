@@ -1,0 +1,496 @@
+#!/usr/bin/env bash
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# ---------------------------------------------------------------------------
+# guard-full-suite.sh — PreToolUse (Bash): while a Ship run is in progress, a
+# command that would run the project's whole suite, or a whole folder of it,
+# runs the tests of the change instead (test-affected.sh).
+#
+# Measured 2026-12-30: an agent told in its prompt to test only what changed ran
+# 4,169 tests anyway, and the task took 45 minutes. A phase does not choose how
+# much to test and neither does the model driving it: the command is rewritten
+# before it starts, in every phase, for whatever stack the project has.
+#
+# Only the test part of a command is replaced; what surrounds it (cd, typecheck,
+# redirections, a pipe into tail) stays. A package script is read through, so
+# `validate` = lint + test keeps its lint. What names files, a pattern or a
+# "changed" flag is left alone. No permission decision is made here: the
+# rewritten command goes through the same approval the original would.
+#
+# A session with no run in progress is never touched, and neither is what the
+# user types in the terminal. Unexpected input exits 0: a guard never breaks a run.
+# ---------------------------------------------------------------------------
+
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ACTIVE_MINUTES=180
+NL=$'\036'
+TAB=$'\037'
+
+input="$(cat)"
+command="$(json_get .tool_input.command <<< "$input")"
+[ -n "$command" ] || exit 0
+cwd="$(json_get .cwd <<< "$input")"
+[ -n "$cwd" ] && [ -d "$cwd" ] || cwd="${CLAUDE_PROJECT_DIR:-$PWD}"
+
+# A run directory with no PR yet and a file written in the last hours.
+run_in_progress() {
+  local top="$1" d
+  [ -n "$top" ] || return 1
+  for d in "$top"/.context/ship-run/*/; do
+    [ -d "$d" ] || continue
+    [ -f "$d/pr-created.txt" ] && continue
+    grep -qs '^result=landed' "$d/pr-land.txt" && continue
+    [ -n "$(find "$d" -maxdepth 1 -type f -mmin "-$ACTIVE_MINUTES" 2>/dev/null | sed -n 1p)" ] && return 0
+  done
+  return 1
+}
+toplevel() { git -C "$1" rev-parse --show-toplevel 2>/dev/null || true; }
+
+ACTIVE=0
+if run_in_progress "$(toplevel "$cwd")" || run_in_progress "${CLAUDE_PROJECT_DIR:-}"; then ACTIVE=1; fi
+if [ "$ACTIVE" -eq 0 ]; then
+  case "$command" in *"cd "*|*" -C "*|*--prefix*|*--dir*|*--cwd*) ;; *) exit 0 ;; esac
+fi
+
+# Cuts a command line into pieces: X (separators, heredoc bodies, comments —
+# copied through) and S (one simple command), each S followed by its words as
+# T <start> <end> <text without quotes>. The S flag says a $(...) follows it.
+# shellcheck disable=SC2016
+LEX='
+function enc(s) { gsub(/\n/, "\036", s); gsub(/\t/, "\037", s); return s }
+function flush_x() { if (x != "") { print "X\t0\t" enc(x); x = "" } }
+function flush_s(dyn,   i) {
+  if (s == "") return
+  endword()
+  if (s ~ /^[ \t]*$/) { x = x s; s = ""; nt = 0; return }
+  flush_x()
+  print "S\t" dyn "\t" enc(s)
+  for (i = 1; i <= nt; i++) print "T\t" ts[i] "\t" te[i] "\t" enc(tw[i])
+  s = ""; nt = 0
+}
+function endword() { if (inw) { nt++; ts[nt] = wstart; te[nt] = length(s); tw[nt] = w; inw = 0; w = "" } }
+function add(raw, val) { if (!inw) { inw = 1; wstart = length(s); w = "" } s = s raw; w = w val }
+function sep(str) { flush_s(0); x = x str }
+{ line = line (NR > 1 ? "\n" : "") $0 }
+END {
+  n = length(line); i = 1; s = x = w = ""; nt = 0; inw = 0; hd = 0
+  while (i <= n) {
+    c = substr(line, i, 1); c2 = substr(line, i, 2)
+    if (c == "\\") {
+      if (substr(line, i + 1, 1) == "\n") { endword(); s = s c2 } else add(c2, substr(line, i + 1, 1))
+      i += 2; continue
+    }
+    if (c == "\047") {
+      j = index(substr(line, i + 1), "\047"); if (j == 0) j = n - i
+      add(substr(line, i, j + 1), substr(line, i + 1, j - 1)); i += j + 1; continue
+    }
+    if (c == "\"") {
+      j = i + 1; v = ""
+      while (j <= n && substr(line, j, 1) != "\"") {
+        if (substr(line, j, 1) == "\\") { v = v substr(line, j + 1, 1); j += 2 } else { v = v substr(line, j, 1); j++ }
+      }
+      add(substr(line, i, j - i + 1), v); i = j + 1; continue
+    }
+    if (c2 == "<<" && substr(line, i, 3) != "<<<") {
+      rest = substr(line, i + 2); strip = 0
+      if (substr(rest, 1, 1) == "-") strip = 1
+      if (match(rest, /^-?[ \t]*[\047"\\]?[A-Za-z_][A-Za-z0-9_]*[\047"]?/)) {
+        d = substr(rest, 1, RLENGTH); raw = "<<" d; gsub(/[^A-Za-z0-9_]/, "", d)
+        hdoc[++hd] = d; hstrip[hd] = strip
+        endword(); add(raw, raw); endword(); i += length(raw); continue
+      }
+    }
+    if (c == "\n") {
+      sep("\n"); i++
+      for (h = 1; h <= hd; h++) {
+        while (i <= n) {
+          j = index(substr(line, i), "\n"); l = j ? substr(line, i, j - 1) : substr(line, i)
+          x = x l (j ? "\n" : ""); i = j ? i + j : n + 1
+          if (hstrip[h]) sub(/^\t+/, "", l)
+          if (l == hdoc[h]) break
+        }
+      }
+      hd = 0; continue
+    }
+    if (c == "#" && !inw) {
+      j = index(substr(line, i), "\n"); l = j ? substr(line, i, j - 1) : substr(line, i)
+      flush_s(0); x = x l; i += length(l); continue
+    }
+    if (c2 == "$(" || c == "`") { l = (c == "`") ? c : c2; endword(); flush_s(1); x = x l; i += length(l); continue }
+    if (c2 == "&&" || c2 == "||" || c2 == ";;" || c2 == "|&") { sep(c2); i += 2; continue }
+    if (c == "&" && (substr(s, length(s), 1) == ">" || substr(line, i + 1, 1) == ">")) { add(c, c); i++; continue }
+    if (c == ";" || c == "|" || c == "&" || c == "(" || c == ")") { sep(c); i++; continue }
+    if (c == " " || c == "\t") { endword(); s = s c; i++; continue }
+    add(c, c); i++
+  }
+  flush_s(0); flush_x()
+}'
+
+quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+abs_dir() {
+  case "$2" in
+    /*) printf '%s' "$2" ;;
+    "~"*) printf '%s' "$HOME${2#\~}" ;;
+    *) printf '%s/%s' "$1" "$2" ;;
+  esac
+}
+
+package_script() {
+  [ -f "$1/package.json" ] || return 0
+  json_get ".scripts.$2" "$1/package.json"
+}
+
+# The folder of the workspace package a --filter/-w/workspace flag names.
+workspace_dir() {
+  local top name="$2" f
+  top="$(toplevel "$1")"
+  [ -n "$top" ] || return 0
+  name="${name%...}"
+  if [ -f "$1/$name/package.json" ]; then printf '%s/%s' "$1" "$name"; return 0; fi
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if [ "$(json_get .name "$top/$f")" = "$name" ]; then dirname "$top/$f"; return 0; fi
+  done <<< "$(git -C "$top" ls-files 'package.json' '*/package.json')"
+}
+
+# Does this argument list name what to run? Files, a pattern, a "changed" flag,
+# or a request that runs no test. A folder and a glob do not: they are the suite.
+names_its_tests() {
+  local dir="$1" a prev="" v
+  shift
+  for a in "$@"; do
+    case "$a" in
+      --changedSince*|--changed|--changed=*|--onlyChanged|-o|--findRelatedTests|--onlyFailures|--lf|--last-failed|--only-failures|--next-failure|--only-changed*|--affected|related|\
+      --tests|--tests=*|-Dtest=*|-Dit.test=*|--filter|--filter=*|-only-testing*|--spec=*|--package|-p=*|\
+      --help|-h|--version|--listTests|--list|--list-tests|--collect-only|--co|--showConfig|--show-config|--clearCache|--init|list) return 0 ;;
+      --testPathPattern=*|--testPathPatterns=*)
+        v="${a#*=}"; [ -n "$v" ] && [ ! -d "$dir/$v" ] && return 0 ;;
+      --|-*) prev="$a"; continue ;;
+      *'*'*|*...) ;;
+      *)
+        v="${a%%::*}"; v="$(sed -E 's/(:[0-9]+)+$//' <<< "$v")"
+        if [ -d "$dir/$v" ]; then :
+        elif [ -f "$dir/$v" ] || [ -f "$v" ]; then
+          case "$prev" in -c|--config|--rootDir|-r|--require|--import|--setupFiles*|--env|--project|--outputFile*|--output|--reporter*|-R|--tsconfig|--loader|-C) ;; *) return 0 ;; esac
+        else
+          case "$prev" in
+            ""|--|-i|--runInBand|--ci|--coverage|--no-coverage|--verbose|--silent|--bail|-b|--run|--no-cache|--passWithNoTests|-u|-q|-v|-vv|-x|-s|--forceExit|--detectOpenHandles|--testPathPattern|--testPathPatterns|--spec|-race|--release|--*=*) return 0 ;;
+          esac
+        fi ;;
+    esac
+    prev="$a"
+  done
+  return 1
+}
+
+REPLACED_DIRS=""
+RESULT=""
+REASON=""
+
+# rewrite <dir> <command> <depth> → RESULT; 0 unchanged · 1 rewritten · 2 cannot be rewritten
+rewrite() {
+  local dir="$1" cmd="$2" depth="$3" out="" changed=0 line kind a b c
+  local -a kinds=() flags=() texts=() first=() count=() words=() starts=() ends=()
+  local n=0 t=0 k rc
+  while IFS= read -r line; do
+    kind="${line%%$'\t'*}"; line="${line#*$'\t'}"
+    a="${line%%$'\t'*}"; line="${line#*$'\t'}"
+    if [ "$kind" = T ]; then
+      b="${line%%$'\t'*}"; c="${line#*$'\t'}"
+      starts[t]="$a"; ends[t]="$b"; words[t]="$c"; t=$((t + 1)); count[n-1]=$((count[n-1] + 1))
+    else
+      kinds[n]="$kind"; flags[n]="$a"; texts[n]="$line"; first[n]="$t"; count[n]=0; n=$((n + 1))
+    fi
+  done <<< "$(LC_ALL=C awk "$LEX" <<< "$cmd")"
+
+  for ((k = 0; k < n; k++)); do
+    if [ "${kinds[k]}" = S ] && [ "${count[k]}" -gt 0 ]; then
+      SEG_TEXT="${texts[k]}"; SEG_DYN="${flags[k]}"; SEG_DIR="$dir"
+      SEG_W=("${words[@]:first[k]:count[k]}")
+      SEG_S=("${starts[@]:first[k]:count[k]}")
+      SEG_E=("${ends[@]:first[k]:count[k]}")
+      rc=0
+      segment "$depth" || rc=$?
+      dir="$SEG_DIR"
+      case "$rc" in
+        1) out="$out$RESULT"; changed=1; continue ;;
+        2) return 2 ;;
+      esac
+    fi
+    out="$out${texts[k]}"
+  done
+  RESULT="$out"
+  return "$changed"
+}
+
+# One simple command: SEG_* in, RESULT out, same codes as rewrite.
+segment() {
+  local depth="$1" i=0 n="${#SEG_W[@]}" w h dir="$SEG_DIR" from runner="" pm="" script="" wsdir="" all=0 j
+  local text="$SEG_TEXT" dyn="$SEG_DYN"
+  local -a W=("${SEG_W[@]}") S=("${SEG_S[@]}") E=("${SEG_E[@]}")
+
+  while [ "$i" -lt "$n" ]; do
+    w="${W[i]}"
+    case "$w" in
+      if|then|else|elif|do|while|until|'!'|'{'|time|nohup|exec|command|env|caffeinate|xvfb-run|sudo) i=$((i + 1)) ;;
+      timeout|gtimeout|nice)
+        i=$((i + 1))
+        while [ "$i" -lt "$n" ]; do
+          case "${W[i]}" in -k|-s|-n) i=$((i + 2)) ;; -*|[0-9]*) i=$((i + 1)) ;; *) break ;; esac
+        done ;;
+      [A-Za-z_]*=*) case "${w%%=*}" in *[!A-Za-z0-9_]*) break ;; *) i=$((i + 1)) ;; esac ;;
+      *) break ;;
+    esac
+  done
+  [ "$i" -lt "$n" ] || return 0
+  from="$i"
+
+  case "${W[i]}" in
+    cd|pushd)
+      if [ $((i + 1)) -lt "$n" ]; then
+        w="$(abs_dir "$dir" "${W[i+1]}")"
+        if [ -d "$w" ]; then SEG_DIR="$w"; fi
+      fi
+      return 0 ;;
+    bash|sh|zsh)
+      for ((j = i + 1; j + 1 < n; j++)); do
+        case "${W[j]}" in
+          -*c)
+            w="${W[j+1]//$NL/$'\n'}"
+            local rc=0
+            [ "$depth" -lt 6 ] || return 0
+            rewrite "$dir" "$w" $((depth + 1)) || rc=$?
+            [ "$rc" -eq 1 ] || return "$rc"
+            RESULT="${text:0:S[j+1]}$(quote "${RESULT//$NL/$'\n'}")${text:E[j+1]}"
+            return 1 ;;
+          -*) ;;
+          *) break ;;
+        esac
+      done ;;
+  esac
+
+  # Launchers and package managers, down to a runner or a package script.
+  while [ "$i" -lt "$n" ]; do
+    h="${W[i]##*/}"
+    case "$h" in
+      npx|bunx|pnpx)
+        i=$((i + 1)); while [ "$i" -lt "$n" ]; do case "${W[i]}" in -*) i=$((i + 1)) ;; *) break ;; esac; done; continue ;;
+      uv|poetry|pipenv|hatch|pdm|rye) [ "${W[i+1]:-}" = run ] || return 0; i=$((i + 2)); continue ;;
+      bundle) [ "${W[i+1]:-}" = exec ] || return 0; i=$((i + 2)); continue ;;
+      python|python3|python3.*|py)
+        case "${W[i+1]:-}" in
+          -m) i=$((i + 2)); continue ;;
+          *manage.py) [ "${W[i+2]:-}" = test ] || return 0; runner=django; i=$((i + 3)); break ;;
+          *) return 0 ;;
+        esac ;;
+      npm|pnpm|yarn|bun)
+        pm="$h"; i=$((i + 1))
+        [ "$pm" = bun ] && [ "${W[i]:-}" = test ] && { runner=bun; i=$((i + 1)); break; }
+        while [ "$i" -lt "$n" ]; do
+          case "${W[i]}" in
+            -C|--dir|--prefix|--cwd) dir="$(abs_dir "$dir" "${W[i+1]:-.}")"; i=$((i + 2)) ;;
+            --dir=*|--prefix=*|--cwd=*) dir="$(abs_dir "$dir" "${W[i]#*=}")"; i=$((i + 1)) ;;
+            -F|--filter|-w|--workspace)
+              if [ "$pm" = pnpm ] && [ "${W[i]}" = -w ]; then dir="$(toplevel "$dir")"; i=$((i + 1))
+              else wsdir="${W[i+1]:-}"; i=$((i + 2)); fi ;;
+            --filter=*|--workspace=*) wsdir="${W[i]#*=}"; i=$((i + 1)) ;;
+            -r|--recursive|--workspaces|-ws) all=1; i=$((i + 1)) ;;
+            workspace) wsdir="${W[i+1]:-}"; i=$((i + 2)) ;;
+            workspaces) all=1; i=$((i + 1)); while [ "$i" -lt "$n" ] && [ "${W[i]}" != run ]; do i=$((i + 1)); done ;;
+            -*) i=$((i + 1)) ;;
+            *) break ;;
+          esac
+        done
+        if [ -n "$wsdir" ]; then
+          w="$(workspace_dir "$dir" "$wsdir")"
+          if [ -n "$w" ]; then dir="$w"; else all=1; fi
+        fi
+        case "${W[i]:-}" in
+          "") return 0 ;;
+          exec|dlx|x) i=$((i + 1)); [ "${W[i]:-}" = -- ] && i=$((i + 1)); continue ;;
+          run|run-script)
+            i=$((i + 1)); while [ "$i" -lt "$n" ]; do case "${W[i]}" in -*) i=$((i + 1)) ;; *) break ;; esac; done
+            script="${W[i]:-}" ;;
+          t|tst) script="test" ;;
+          *) script="${W[i]}" ;;
+        esac
+        [ -n "$script" ] || return 0
+        if [ "$all" -eq 0 ] && [ -z "$(package_script "$dir" "$script")" ]; then
+          [ "$script" = test ] && return 0
+          script=""; continue
+        fi
+        i=$((i + 1)); break ;;
+      node)
+        for ((j = i + 1; j < n; j++)); do
+          case "${W[j]}" in
+            --test) runner=node; i=$((i + 1)); break ;;
+            */jest/bin/jest.js|*/.bin/jest) runner=jest; i=$((j + 1)); break ;;
+            */vitest/vitest.mjs|*/.bin/vitest) runner=vitest; i=$((j + 1)); break ;;
+            -*) ;;
+            *) return 0 ;;
+          esac
+        done
+        [ -n "$runner" ] || return 0
+        break ;;
+      *) break ;;
+    esac
+  done
+
+  if [ -z "$runner" ] && [ -z "$script" ]; then
+    [ "$i" -lt "$n" ] || return 0
+    h="${W[i]##*/}"; w="${W[i+1]:-}"
+    case "$h" in
+      jest|vitest|mocha|ava|rspec|bats|phpunit|pest|paratest|tox|nox|ctest) runner="$h"; i=$((i + 1)) ;;
+      pytest|py.test) runner=pytest; i=$((i + 1)) ;;
+      unittest) runner=unittest; i=$((i + 1)) ;;
+      go|cargo|dotnet|mix|flutter|dart|swift|deno|playwright|detox|sbt|rails|composer|artisan)
+        [ "$w" = test ] || return 0; runner="$h"; i=$((i + 2)) ;;
+      php) [ "${w##*/}" = artisan ] && [ "${W[i+2]:-}" = test ] || return 0; runner=artisan; i=$((i + 3)) ;;
+      cypress) [ "$w" = run ] || return 0; runner=cypress; i=$((i + 2)) ;;
+      gradle|gradlew|mvn|mvnw|make|just|task|rake|xcodebuild|turbo|nx|lerna)
+        for ((j = i + 1; j < n; j++)); do
+          case "${W[j]}" in
+            test|tests|check|spec|verify|*:test|connectedAndroidTest|test-all|test_all|--target=test|--targets=test) runner="$h" ;;
+          esac
+        done
+        [ -n "$runner" ] || return 0
+        i=$((i + 1)) ;;
+      *)
+        w="$(sed -n 's/^- Test Framework:[[:space:]]*//p' "$(toplevel "$dir")/ship/config.md" 2>/dev/null | sed -n 1p || true)"
+        [ -n "$w" ] && [ "${w%% *}" = "${W[i]}" ] || return 0
+        case "$w" in */*) runner=custom; i=$((i + 1)) ;; *) return 0 ;; esac ;;
+    esac
+  fi
+
+  # The arguments, with redirections set apart: they survive the replacement.
+  local -a args=() kept=()
+  local redirs="" raw
+  for ((j = i; j < n; j++)); do
+    raw="${text:S[j]:E[j]-S[j]}"
+    if [[ "$raw" =~ ^[0-9]*(\&?\>\>?|\<) ]]; then
+      redirs="$redirs $raw"
+      if [[ "$raw" =~ ^[0-9]*(\&?\>\>?|\<)$ ]] && [ $((j + 1)) -lt "$n" ]; then
+        j=$((j + 1)); redirs="$redirs ${text:S[j]:E[j]-S[j]}"
+      fi
+      continue
+    fi
+    args+=("${W[j]}")
+    case "$raw" in
+      run|watch|dev) [ "$runner" = vitest ] && { [ "$raw" = run ] && kept+=("$raw"); continue; } ;;
+      --coverage*|--cov|--cov=*|--watch|--watchAll*) continue ;;
+      --) continue ;;
+    esac
+    if [ "${raw:0:1}" != - ] && { [ -d "$dir/${W[j]}" ] || [[ "${W[j]}" == *'*'* ]] || [[ "${W[j]}" == *... ]]; }; then
+      case "${W[j-1]}" in --rootDir|-C|--config|-c|--project) kept+=("$raw") ;; esac
+      continue
+    fi
+    kept+=("$raw")
+  done
+  [ "$dyn" = 1 ] && return 0
+
+  local -a probe=()
+  for w in ${args[@]+"${args[@]}"}; do
+    case "$runner:$w" in vitest:run|vitest:watch|vitest:dev) continue ;; esac
+    probe+=("$w")
+  done
+  case "$runner" in
+    go)
+      local broad=0
+      for w in ${probe[@]+"${probe[@]}"}; do case "$w" in *...) broad=1 ;; esac; done
+      [ "$broad" -eq 1 ] || return 0 ;;
+    make|just|task|rake|gradle|gradlew|mvn|mvnw|xcodebuild|turbo|nx|lerna)
+      for w in ${probe[@]+"${probe[@]}"}; do
+        case "$w" in --tests|--tests=*|-Dtest=*|-Dit.test=*|-only-testing*|--affected|affected|TEST=*|SPEC=*|FILE=*|-n|--dry-run|--help) return 0 ;; esac
+      done ;;
+    cargo)
+      for w in ${probe[@]+"${probe[@]}"}; do case "$w" in -p|--package|--package=*|--test|--test=*|--no-run|--help) return 0 ;; esac; done
+      names_its_tests "$dir" ${probe[@]+"${probe[@]}"} && return 0 ;;
+    *) names_its_tests "$dir" ${probe[@]+"${probe[@]}"} && return 0 ;;
+  esac
+
+  local call body="" rc=0
+  call="bash $(quote "$HOOK_DIR/test-affected.sh")"
+  [ "$dir" = "$SEG_DIR" ] || call="$call --dir $(quote "$dir")"
+
+  if [ -n "$script" ]; then
+    case "$script" in *changed*|*affected*|*related*) return 0 ;; esac
+    if [ "$all" -eq 0 ]; then
+      body="$(package_script "$dir" "$script")"
+      if [ "$depth" -lt 6 ]; then
+        local caller="$SEG_DIR"
+        rewrite "$dir" "$body" $((depth + 1)) || rc=$?
+        SEG_DIR="$caller"
+        [ "$rc" -eq 2 ] && return 2
+      fi
+      if [ "$rc" -eq 1 ]; then
+        body="${RESULT//$NL/$'\n'}"
+        if [ "$dir" != "$SEG_DIR" ] || [[ "$body" == *[\;\&\|]* ]] || [[ "$body" =~ ^[[:space:]]*[A-Za-z_]+= ]]; then
+          call="bash -c $(quote "cd $(quote "$dir") && export PATH=\"\$PWD/node_modules/.bin:$(toplevel "$dir")/node_modules/.bin:\$PATH\" && { $body; }")"
+        else
+          call="$body"
+        fi
+        RESULT="${text:0:S[from]}$call$redirs "
+        return 1
+      fi
+    fi
+    # A script whose body says nothing this file can read is judged by its name.
+    case "$script" in
+      test|tests|e2e|test:unit|test:int|test:integration|test:e2e|test:all|test:ci|test:full|test:cov|test:coverage) ;;
+      *) return 0 ;;
+    esac
+    [ "$all" -eq 1 ] && call="$call --workspaces"
+  else
+    case "$runner" in
+      turbo|nx|lerna)
+        for w in "${probe[@]}"; do
+          case "$w" in lint|build|typecheck|check-types) REASON="it mixes the whole test suite with other tasks; run those tasks without test"; return 2 ;; esac
+        done
+        call="$call --workspaces" ;;
+      custom) ;;
+      *)
+        call="$call --runner $runner --"
+        for ((j = from; j < i; j++)); do call="$call ${text:S[j]:E[j]-S[j]}"; done
+        for w in ${kept[@]+"${kept[@]}"}; do call="$call $w"; done ;;
+    esac
+  fi
+
+  # A project with its own test:changed answers once, however many layers were asked.
+  if [ -n "$(package_script "$dir" test:changed)" ]; then
+    case "$REPLACED_DIRS" in *"|$dir|"*) call=":" ;; *) REPLACED_DIRS="$REPLACED_DIRS|$dir|" ;; esac
+  fi
+  if [ "$ACTIVE" -eq 0 ]; then
+    run_in_progress "$(toplevel "$dir")" || return 0
+  fi
+  RESULT="${text:0:S[from]}$call$redirs "
+  return 1
+}
+
+json_string() {
+  LC_ALL=C awk '
+    { line = line (NR > 1 ? "\n" : "") $0 }
+    END {
+      gsub(/\\/, "\\\\", line); gsub(/"/, "\\\"", line)
+      gsub(/\n/, "\\n", line); gsub(/\t/, "\\t", line); gsub(/\r/, "\\r", line)
+      printf "\"%s\"", line
+    }' <<< "$1"
+}
+
+rc=0
+rewrite "$cwd" "$command" 0 || rc=$?
+case "$rc" in
+  1)
+    RESULT="${RESULT//$NL/$'\n'}"; RESULT="${RESULT//$TAB/$'\t'}"
+    fields="\"command\":$(json_string "$RESULT")"
+    v="$(json_get .tool_input.description <<< "$input")"
+    [ -n "$v" ] && fields="$fields,\"description\":$(json_string "$v")"
+    for f in timeout run_in_background dangerouslyDisableSandbox; do
+      v="$(json_get ".tool_input.$f" <<< "$input")"
+      [ -n "$v" ] && fields="$fields,\"$f\":$v"
+    done
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{%s}}}\n' "$fields" ;;
+  2)
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":%s}}\n' \
+      "$(json_string "Ship: this command runs the whole test suite and could not be narrowed: ${REASON:-its shape is not readable}. For the tests of this change: bash $HOOK_DIR/test-affected.sh --workspaces. The full suite is the user's own run.")" ;;
+esac
+exit 0
