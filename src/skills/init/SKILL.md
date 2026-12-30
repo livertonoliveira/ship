@@ -50,6 +50,7 @@ Create `ship/`, `ship/changes/`, `ship/changes/archive/`, `ship/audits/`, and `s
 - Frontend: [detected or "none"]
 - Package Manager: [detected]
 - Test Framework: [detected]
+- Test Changed: [command that tests only what changed since `$SHIP_BASE_REF`, for a stack with no `test:changed` package script; or "none"]
 - Typecheck: [detected command or "none"]
 - Lint: [detected command or "none"; `{files}` in it receives only the files develop touched]
 - Lint fix: [the linter's autofix with `{files}` (e.g. `npx eslint --fix {files}`, `ruff check --fix {files}`), or "none"; run on develop's files before static checks]

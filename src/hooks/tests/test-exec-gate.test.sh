@@ -112,6 +112,18 @@ test_no_task_test_never_runs_the_whole_suite() {
   if [ -z "$bad" ]; then log_pass "$name"; else log_fail "$name —$bad"; fi
 }
 
+test_changed_reads_the_configured_command_without_a_package_script() {
+  local name="--changed runs ship/config.md's Test Changed on a stack with no test:changed script"
+  local d rc=0; d="$(mktemp -d)"
+  setup_repo "$d"
+  printf -- '- Test Changed: ./changed.sh\n' >> "$d/config.md"
+  printf '#!/usr/bin/env bash\necho "$SHIP_BASE_REF" > base.txt\necho "3 passed"\n' > "$d/changed.sh"
+  chmod +x "$d/changed.sh"
+  (cd "$d" && bash "$TEST_EXEC" scratch --changed abc123 --config config.md >/dev/null 2>&1) || rc=$?
+  if [ "$rc" -eq 0 ] && [ "$(cat "$d/base.txt" 2>/dev/null)" = abc123 ]; then log_pass "$name"; else log_fail "$name (rc=$rc)"; fi
+  rm -rf "$d"
+}
+
 # Measured live: pnpm 11 refused the repo's build scripts, `pnpm typecheck`
 # died inside `pnpm install`, and the node spent a remediation round on a
 # typecheck that had compiled nothing.
@@ -370,6 +382,7 @@ test_a_row_the_runner_cannot_load_is_recorded_not_run() {
 
 test_skip_in_contract_file_fails_the_gate
 test_no_task_test_never_runs_the_whole_suite
+test_changed_reads_the_configured_command_without_a_package_script
 test_skip_outside_the_contract_is_only_reported
 test_pytest_skip_marker_is_caught
 test_static_that_never_ran_is_an_environment_stop
