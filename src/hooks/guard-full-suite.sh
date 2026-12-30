@@ -126,7 +126,8 @@ END {
   flush_s(0); flush_x()
 }'
 
-quote() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+# The replacement sits in a variable: bash 3.2 keeps its backslashes otherwise.
+quote() { local q="'\\''"; printf "'%s'" "${1//\'/$q}"; }
 
 abs_dir() {
   case "$2" in

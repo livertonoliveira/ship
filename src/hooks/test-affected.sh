@@ -154,9 +154,9 @@ affected_tests() {
   [ -n "$tests" ] || return 0
   stems="$(while IFS= read -r f; do
       grep -qE "$TEST_FILE_RE" <<< "$f" && continue
-      case "$f" in *.md|*.txt|*.lock|*lock.json|*lock.yaml|*.png|*.jpg|*.svg) continue ;; esac
+      case "$f" in (*.md|*.txt|*.lock|*lock.json|*lock.yaml|*.png|*.jpg|*.svg) continue ;; esac
       b="${f##*/}"; s="${b%%.*}"
-      case "$s" in index|main|mod|lib|__init__|"") s="$(basename "$(dirname "$f")")" ;; esac
+      case "$s" in (index|main|mod|lib|__init__|"") s="$(basename "$(dirname "$f")")" ;; esac
       [ "${#s}" -ge 3 ] || continue
       printf '%s\n' "$s"
       awk -v s="$s" 'BEGIN { n = split(s, w, /[_-]/); if (n > 1 || s ~ /^[a-z]/) { for (i = 1; i <= n; i++) o = o toupper(substr(w[i], 1, 1)) substr(w[i], 2); print o } }'
