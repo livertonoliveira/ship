@@ -406,10 +406,6 @@ layer_command_words() {
 # One run per layer, outputs concatenated so parse_failed_files and the report
 # see every failure regardless of which runner produced it.
 run_suites_by_layer() {
-  if [ -z "$TEST_ENTRIES" ]; then
-    run_suite "${CMD_WORDS[@]}"
-    return 0
-  fi
   local combined layers l p rc=0
   combined="$(mktemp)"
   layers="$(printf '%s\n' "$TEST_ENTRIES" | cut -f1 | sort -u)"
@@ -644,13 +640,17 @@ write_reports() {
     fi
   } > "$scratch/test-failures.md"
 
-  local gate="pass"
+  local gate="pass" note=""
+  if [ "${NO_TASK_TESTS:-0}" -eq 1 ]; then
+    gate="skip"
+    note="no test file in this task"
+  fi
   [ "$exit_code" -ne 0 ] && gate="fail"
 
   local ts run_placeholder
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   run_placeholder='#<RUN>'
-  printf '| test | %s | %s | - | %s | 0 | 0 | 0 | 0 | |\n' "$run_placeholder" "$ts" "$gate" > "$scratch/phase-status-test.md"
+  printf '| test | %s | %s | - | %s | 0 | 0 | 0 | 0 | %s |\n' "$run_placeholder" "$ts" "$gate" "$note" > "$scratch/phase-status-test.md"
 }
 
 # Runs typecheck + lint concurrently, collecting real exit codes into
@@ -763,6 +763,7 @@ main() {
   TYPECHECK_OUT=""
   LINT_OUT=""
   SUITE_SKIPPED=0
+  NO_TASK_TESTS=0
   RUN_OUTPUT_FILE=""
   RUN_EXIT_CODE=0
   TEST_ENTRIES=""
@@ -896,6 +897,12 @@ main() {
   if [ "$TYPECHECK_EXIT" -gt 0 ]; then
     SUITE_SKIPPED=1
     RUN_EXIT_CODE=1
+    FAILED_FILES=""
+  elif [ -z "$TEST_ENTRIES" ]; then
+    # The runner given no path runs the whole project. The full suite is the
+    # user's own periodic run; what this change can break is proven by the
+    # project's test:changed before anything merges.
+    NO_TASK_TESTS=1
     FAILED_FILES=""
   else
     run_suites_by_layer
