@@ -140,6 +140,9 @@ test_a_runner_written_for_people_is_still_the_runner() {
   mkdir -p "$d/bin"
   printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/yarn-calls.txt"\necho "Tests:       1 passed, 1 total"\nexit 0\n' "$d" > "$d/bin/yarn"
   chmod +x "$d/bin/yarn"
+  mkdir -p "$d/test"
+  : > "$d/test/a.spec.ts"
+  printf -- '- test/a.spec.ts (unit)\n' > "$d/scratch/generated-tests.md"
   local rc=0
   (cd "$d" && PATH="$d/bin:$PATH" bash "$TEST_EXEC" scratch --config config.md >/dev/null 2>&1) || rc=$?
   if [ "$rc" -eq 0 ] && grep -q '^test' "$d/yarn-calls.txt" 2>/dev/null; then

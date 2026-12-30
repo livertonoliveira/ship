@@ -28,9 +28,15 @@ function setupProject({ testRunner, packageManager, testFileContent } = {}) {
   fs.writeFileSync(path.join(dir, 'ship', 'config.md'), '# Config\n');
 
   if (testFileContent !== undefined) {
-    fs.writeFileSync(path.join(dir, 'tests', 'math.test.js'), testFileContent);
+    listTaskTest(dir, 'tests/math.test.js', testFileContent);
   }
   return dir;
+}
+
+function listTaskTest(dir, file, content = '') {
+  fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+  fs.writeFileSync(path.join(dir, file), content);
+  fs.writeFileSync(path.join(dir, 'scratch', 'generated-tests.md'), `# Generated Tests\n\n- ${file} (unit)\n`);
 }
 
 const PASSING_TEST = `
@@ -136,10 +142,7 @@ test('jest-style runner composes "<package manager> test", forwards file args af
     path.join(dir, 'package.json'),
     JSON.stringify({ name: 'fixture', scripts: { test: './fake-jest.sh' } })
   );
-  fs.writeFileSync(
-    path.join(dir, 'scratch', 'generated-tests.md'),
-    '# Generated Tests\n\n- src/bar.test.js (unit)\n'
-  );
+  listTaskTest(dir, 'src/bar.test.js');
   const res = run(dir, ['scratch']);
   assert.equal(res.status, 1);
   const failuresContent = fs.readFileSync(path.join(dir, 'scratch', 'test-failures.md'), 'utf8');
@@ -165,10 +168,7 @@ test('jest "Test suite failed to run" (FAIL block, no ✕ markers) is listed as 
     path.join(dir, 'package.json'),
     JSON.stringify({ name: 'fixture', scripts: { test: './fake-jest.sh' } })
   );
-  fs.writeFileSync(
-    path.join(dir, 'scratch', 'generated-tests.md'),
-    '# Generated Tests\n\n- src/broken.test.js (unit)\n'
-  );
+  listTaskTest(dir, 'src/broken.test.js');
   const res = run(dir, ['scratch']);
   assert.equal(res.status, 1);
   const failuresContent = fs.readFileSync(path.join(dir, 'scratch', 'test-failures.md'), 'utf8');
@@ -190,6 +190,7 @@ test('suite failing with unparseable output embeds the raw tail instead of a con
   );
   fs.chmodSync(fakeRunner, 0o755);
   fs.writeFileSync(path.join(dir, 'scratch', 'stack.md'), `# Stack\n\n- Test Framework: ${fakeRunner}\n`);
+  listTaskTest(dir, 'src/a.test.js');
   const res = run(dir, ['scratch']);
   assert.equal(res.status, 1);
   const failuresContent = fs.readFileSync(path.join(dir, 'scratch', 'test-failures.md'), 'utf8');
@@ -361,6 +362,7 @@ test('pytest-style FAILED summary lines are parsed into per-file failure counts'
   );
   fs.chmodSync(fakePytest, 0o755);
   fs.writeFileSync(path.join(dir, 'scratch', 'stack.md'), `# Stack\n\n- Test Framework: ${fakePytest}\n`);
+  listTaskTest(dir, 'test_math.py');
   const res = run(dir, ['scratch']);
   assert.equal(res.status, 1);
   const failuresContent = fs.readFileSync(path.join(dir, 'scratch', 'test-failures.md'), 'utf8');

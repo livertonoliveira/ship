@@ -85,6 +85,33 @@ test_pytest_skip_marker_is_caught() {
   rm -rf "$d"
 }
 
+# The runner given no path runs the whole project. A repo with the test phase
+# disabled never writes the list, and every task there paid for the full suite.
+test_no_task_test_never_runs_the_whole_suite() {
+  local name="with no test file of its own (list absent, empty, files gone, nothing runnable) the task runs no suite and records a skip"
+  local case_name bad=""
+  for case_name in absent empty gone unrunnable; do
+    local d; d="$(mktemp -d)"
+    setup_repo "$d"
+    printf '#!/usr/bin/env bash\ntouch suite-ran.txt\necho "Tests: 900 passed"\nexit 0\n' > "$d/suite.sh"
+    chmod +x "$d/suite.sh"
+    : > "$d/flow.yaml"
+    case "$case_name" in
+      empty) printf '# Generated Tests\n\n' > "$d/scratch/generated-tests.md" ;;
+      gone) printf -- '- test/gone.spec.ts (unit)\n' > "$d/scratch/generated-tests.md" ;;
+      unrunnable) printf -- '- flow.yaml (e2e)\n' > "$d/scratch/generated-tests.md" ;;
+    esac
+    local rc=0
+    (cd "$d" && bash "$TEST_EXEC" scratch --config config.md >/dev/null 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ] || [ -f "$d/suite-ran.txt" ] \
+      || ! grep -q '| skip |.*no test file in this task' "$d/scratch/phase-status-test.md"; then
+      bad="$bad $case_name(rc=$rc)"
+    fi
+    rm -rf "$d"
+  done
+  if [ -z "$bad" ]; then log_pass "$name"; else log_fail "$name —$bad"; fi
+}
+
 # Measured live: pnpm 11 refused the repo's build scripts, `pnpm typecheck`
 # died inside `pnpm install`, and the node spent a remediation round on a
 # typecheck that had compiled nothing.
@@ -135,6 +162,8 @@ test_suite_whose_global_setup_failed_is_an_environment_stop() {
   local d; d="$(mktemp -d)"
   setup_repo "$d"
   printf '#!/usr/bin/env bash\necho "Error: Jest: Got error running globalSetup - /w/test/setup/jest-global-setup.ts, reason: Could not find a working container runtime strategy"\nexit 1\n' > "$d/suite.sh"
+  printf 'it("x", () => {});\n' > "$d/test/a.spec.ts"
+  printf -- '- test/a.spec.ts (unit)\n' > "$d/scratch/generated-tests.md"
   chmod +x "$d/suite.sh"
   local rc=0
   (cd "$d" && bash "$TEST_EXEC" scratch --config config.md >/dev/null 2>&1) || rc=$?
@@ -175,6 +204,8 @@ test_runner_that_never_ran_is_an_environment_stop() {
   local d; d="$(mktemp -d)"
   setup_repo "$d"
   printf '#!/usr/bin/env bash\necho "sh: jest: command not found"\nexit 127\n' > "$d/suite.sh"
+  printf 'it("x", () => {});\n' > "$d/test/a.spec.ts"
+  printf -- '- test/a.spec.ts (unit)\n' > "$d/scratch/generated-tests.md"
   chmod +x "$d/suite.sh"
   local rc=0
   (cd "$d" && bash "$TEST_EXEC" scratch --config config.md >/dev/null 2>&1) || rc=$?
@@ -338,6 +369,7 @@ test_a_row_the_runner_cannot_load_is_recorded_not_run() {
 }
 
 test_skip_in_contract_file_fails_the_gate
+test_no_task_test_never_runs_the_whole_suite
 test_skip_outside_the_contract_is_only_reported
 test_pytest_skip_marker_is_caught
 test_static_that_never_ran_is_an_environment_stop
