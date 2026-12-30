@@ -326,6 +326,36 @@ Camadas desabilitadas não são geradas durante o pipeline normal. Para auditar 
 
 > O `/ship:audit:tests` audita a cobertura de testes em todas as camadas do projeto, independente de quais camadas a pipeline gera.
 
+### Testar só o que mudou: `test:changed`
+
+O projeto diz como testar uma mudança; o Ship garante que é isso que roda. O contrato é um script no `package.json`:
+
+| Executor | `test:changed` |
+|----------|----------------|
+| Jest | `jest --changedSince=${SHIP_BASE_REF:-origin/main} --passWithNoTests` |
+| Vitest | `vitest run --changed ${SHIP_BASE_REF:-origin/main} --passWithNoTests` |
+
+Tem duas configs de Jest (unit e integration)? Encadeie as duas com `&&`, cada uma com o seu `-c`. Em stack sem `package.json`, declare o comando no `ship/config.md`: `- Test Changed: ./scripts/test-changed.sh`.
+
+O Ship roda esse script em dois momentos: no lugar de qualquer comando de suíte inteira que um agente dispare durante uma execução, e antes de um PR entrar. **Sem ele, nada é mergeado.**
+
+O que o script precisa fazer:
+
+1. **Medir a partir de `SHIP_BASE_REF`.** O Ship preenche com o commit base da mudança. O trecho `:-origin/main` só vale quando você roda o script à mão; use ali a branch principal do seu projeto.
+2. **Sair com erro quando um teste falha**, e com zero quando a mudança não alcança nenhum teste (`--passWithNoTests`).
+3. **Terminar sozinho e manter o resumo do executor na saída.** Sem modo watch e sem silenciar a saída: sair com zero sem relatar nada conta como falha de ambiente, não como aprovação.
+4. **Rodar só testes.** Build, lint e cobertura ficam em outros scripts, como o `validate`.
+
+Jest e Vitest seguem os imports. Uma mudança que nenhum teste importa, como uma migration SQL ou um JSON lido em tempo de execução, não seleciona nada: se o seu projeto depende de arquivos assim, faça o próprio script incluir esses testes.
+
+Para conferir, numa branch com uma mudança pequena:
+
+```bash
+SHIP_BASE_REF=$(git merge-base HEAD origin/main) pnpm test:changed
+```
+
+Devem rodar poucos arquivos, não a suíte inteira. A suíte completa continua sendo sua, para rodar quando quiser.
+
 ### Profundidade dos Cenários
 
 O campo `Scenario Depth` controla quantos cenários de teste o `/ship:spec` cria por critério de aceite:
