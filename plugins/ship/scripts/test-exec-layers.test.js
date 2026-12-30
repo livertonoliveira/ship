@@ -120,14 +120,14 @@ test('a failing layer fails the phase even when another layer is green', () => {
   assert.match(statusRow, /\| test \| #<RUN> \|.*\| fail \|/);
 });
 
-test('an empty manifest still runs the generic suite once', () => {
+test('an empty manifest runs no suite: the generic command without a path is the whole project', () => {
   const dir = setupProject({
     scripts: { test: RECORD('generic') },
     manifest: '# Generated Tests\n\n',
   });
   const res = run(dir, ['scratch']);
   assert.equal(res.status, 0, res.stderr);
-  const calls = invocations(dir);
-  assert.equal(calls.length, 1);
-  assert.match(calls[0], /^generic\s*$/);
+  assert.equal(invocations(dir).length, 0);
+  const statusRow = fs.readFileSync(path.join(dir, 'scratch', 'phase-status-test.md'), 'utf8');
+  assert.match(statusRow, /\| skip \|.*no test file in this task/);
 });
