@@ -25,8 +25,6 @@ set -euo pipefail
 # Exit: the runner's own code · 0 nothing to test · 5 no way to narrow this runner
 # ---------------------------------------------------------------------------
 
-TEST_FILE_RE='([._-](test|spec|e2e-spec|e2e|cy)\.[A-Za-z]+$|(^|/)test_[^/]+\.py$|(Test|Tests|Spec)\.(php|java|kt|scala|cs|swift|groovy)$|(^|/)__tests__/.*\.[cm]?[jt]sx?$|\.bats$)'
-
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/test-affected.sh"
 dir="." workspaces=0 runner=""
 while [ $# -gt 0 ]; do
