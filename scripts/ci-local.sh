@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# Runs the CI on this machine, in an Ubuntu 24.04 container, for when GitHub
-# Actions is unavailable. Needs Docker.
+# Runs the CI on this machine, in an Ubuntu 24.04 container. This is the only
+# CI: nothing runs on GitHub. Needs Docker.
 #
 #   ci-local.sh [commit]     default: HEAD — what is committed, never the working tree
 #
-# The steps are read from .github/workflows (ci.yml and release.yml), so a
-# change to the CI is a change here. Every job gets its own copy of the commit
-# and the jobs run at the same time. Two things differ from GitHub: `uses:`
-# steps are provided by the image, and the CPU is this machine's. version-guard
-# and version-bump are not run: they act on the push, not on the code.
+# The steps are read from ci/ci.yml and ci/release.yml, in the GitHub workflow
+# format. Every job gets its own copy of the commit and the jobs run at the same
+# time. `uses:` steps are provided by the image.
 
 set -euo pipefail
 
@@ -35,7 +33,7 @@ import os, subprocess, sys, threading, time, yaml
 
 jobs = []
 for wf in ("ci.yml", "release.yml"):
-    with open(f"/src/.github/workflows/{wf}") as f:
+    with open(f"/src/ci/{wf}") as f:
         for key, job in yaml.safe_load(f)["jobs"].items():
             jobs.append((f"{wf[:-4]}-{key}", job))
 

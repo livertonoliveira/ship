@@ -12,7 +12,7 @@ on:
       - 'plugins/ship/skills/**'
       - 'plugins/ship/scripts/**'
       - 'plugins/ship/package.json'
-      - '.github/workflows/release.yml'
+      - 'ci/release.yml'
 
 permissions:
   contents: read
