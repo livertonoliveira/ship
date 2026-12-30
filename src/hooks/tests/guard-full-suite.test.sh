@@ -88,6 +88,56 @@ untouched "echo pnpm test"
 untouched "$(printf 'cat > run.md <<EOF\npnpm test\nEOF')" "$REPO" "a heredoc body that mentions the suite"
 untouched "bash $SCRIPT_DIR/../test-affected.sh --runner jest -- jest"
 
+# A word is a piece of the path: what it reaches decides, all the words together.
+mkdir -p "$REPO/test/agenda"
+for n in $(seq 1 21); do touch "$REPO/test/agenda/case-$n.test.ts"; done
+touch "$REPO/test/unit/comandas.test.ts"
+gone() {
+  local new
+  new="$(guard "$1" | json_get .hookSpecificOutput.updatedInput.command)"
+  if grep -qF 'test-affected.sh' <<< "$new" && ! grep -qE -- "$2" <<< "$new"; then log_pass "dropped from the replacement: $1"
+  else log_fail "dropped from the replacement: $1 (got: ${new:-unchanged})"; fi
+}
+swapped "npx vitest run agenda" "--runner vitest"
+swapped "npx vitest run agenda comandas" "--runner vitest"
+swapped "npx vitest run comandas agenda" "--runner vitest"
+swapped "npx vitest run test/unit/a.test.ts agenda" "--runner vitest"
+swapped "npx jest --testPathPattern=agenda" "--runner jest"
+swapped "npx jest --testPathPattern agenda" "--runner jest"
+swapped "npx jest 'AGENDA|comandas'" "--runner jest"
+swapped "pnpm test agenda" "--runner jest"
+swapped "npx vitest run agenda -t agenda --silent" "-t agenda --silent"
+gone "npx vitest run agenda comandas test/unit/a.test.ts" "agenda|comandas|a\.test"
+gone "npx jest --testPathPattern agenda" "testPathPattern|agenda"
+untouched "npx vitest run comandas"
+untouched "npx jest -c jest.unit.js comandas"
+swapped "npx jest test/unit comandas"
+untouched "npx vitest run case-1.test comandas"
+untouched "npx jest --testPathPattern=comandas"
+untouched "npx vitest run agenda --changed main"
+untouched "pnpm lint agenda"
+untouched "cargo test agenda"
+untouched "pnpm test:e2e agenda"
+mkdir -p "$REPO/e2e/agenda" "$REPO/cfg"
+touch "$REPO/e2e/agenda/one.spec.ts"
+untouched "npx playwright test agenda" "$REPO" "playwright with no config to read"
+printf "export default { testDir: './e2e' }\n" > "$REPO/playwright.config.ts"
+untouched "npx playwright test agenda" "$REPO" "playwright counts its own folder, not the unit tests"
+for n in $(seq 1 21); do touch "$REPO/e2e/agenda/case-$n.spec.ts"; done
+swapped "npx playwright test agenda" "--runner playwright"
+swapped "npx playwright test --project=web agenda" "--project=web"
+printf "export default { testDir: '../e2e' }\n" > "$REPO/cfg/pw.ts"
+swapped "npx playwright test -c cfg/pw.ts agenda" "-c cfg/pw.ts"
+gone "npx playwright test -c cfg/pw.ts agenda" "agenda"
+untouched "npx playwright test -c cfg/pw.ts one.spec"
+printf "export default { testDir: join(root, 'e2e') }\n" > "$REPO/playwright.config.ts"
+untouched "npx playwright test agenda" "$REPO" "playwright whose testDir is computed"
+printf "export default {}\n" > "$REPO/e2e/playwright.config.ts"
+gone "npx playwright test --config=e2e/playwright.config.ts agenda" "agenda"
+untouched "npx playwright test --config=e2e/playwright.config.ts one.spec"
+rm -r "$REPO/e2e" "$REPO/cfg" "$REPO/playwright.config.ts"
+rm -r "$REPO/test/agenda" "$REPO/test/unit/comandas.test.ts"
+
 # A shell script of the repository is read through, functions included.
 mkdir -p "$REPO/scripts" "$REPO/bin"
 cat > "$REPO/scripts/validate.sh" <<'SH'
