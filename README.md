@@ -328,6 +328,36 @@ Disabled layers are not generated during the normal pipeline. To audit and backf
 
 > `/ship:audit:tests` audits test coverage across all project layers, regardless of which layers the pipeline generates.
 
+### Testing Only What Changed: `test:changed`
+
+Your project says how to test a change; Ship makes sure that is what runs. The contract is one script in `package.json`:
+
+| Runner | `test:changed` |
+|--------|----------------|
+| Jest | `jest --changedSince=${SHIP_BASE_REF:-origin/main} --passWithNoTests` |
+| Vitest | `vitest run --changed ${SHIP_BASE_REF:-origin/main} --passWithNoTests` |
+
+Two Jest configs (unit and integration)? Chain both with `&&`, each with its own `-c`. On a stack with no `package.json`, declare the command in `ship/config.md` instead: `- Test Changed: ./scripts/test-changed.sh`.
+
+Ship runs it in two moments: in place of any whole-suite command an agent issues during a run, and before a PR lands. **Without it, nothing merges.**
+
+What the script must do:
+
+1. **Measure from `SHIP_BASE_REF`.** Ship sets it to the base commit of the change. The `:-origin/main` part is only for when you run the script by hand; use your own trunk there.
+2. **Exit non-zero when a test fails**, and zero when the change reaches no test (`--passWithNoTests`).
+3. **Finish on its own and keep the runner's summary in the output.** No watch mode, no silenced output: a zero exit that reports nothing counts as an environment failure, not as a pass.
+4. **Run tests only.** Build, lint and coverage belong in other scripts, such as `validate`.
+
+Jest and Vitest follow imports. A change that no test imports, such as a SQL migration or a JSON read at runtime, selects nothing: if your project depends on files like that, have the script add those tests itself.
+
+To check it, on a branch with a small change:
+
+```bash
+SHIP_BASE_REF=$(git merge-base HEAD origin/main) pnpm test:changed
+```
+
+It should run a handful of files, not the whole suite. The full suite stays yours to run, whenever you choose.
+
 ### Scenario Depth
 
 The `Scenario Depth` field controls how many test scenarios `/ship:spec` creates per acceptance criterion:
