@@ -220,6 +220,42 @@ else
   log_fail "a suite that cannot be separated from other tasks is refused (got: $out)"
 fi
 
+# A loop is read with each item of its list in place of the variable.
+refused() {
+  local out reason
+  out="$(guard "$1")"
+  reason="$(json_get .hookSpecificOutput.permissionDecisionReason <<< "$out")"
+  if [ "$(json_get .hookSpecificOutput.permissionDecision <<< "$out")" = deny ] && grep -qF 'without the loop' <<< "$reason"; then
+    log_pass "refused: $1"
+  else
+    log_fail "refused: $1 (got: ${out:-unchanged})"
+  fi
+}
+refused 'for c in lint test; do pnpm $c; done'
+refused 'for c in lint test:unit; do pnpm run "${c}" 2>&1 | tail -5 || break; done'
+refused "$(printf 'for c in lint \\\n  test\ndo\n  echo "== $c"\n  pnpm $c\ndone')"
+refused 'for c in lint "exec jest --coverage"; do pnpm $c; done'
+refused 'for c in "pnpm lint" "npx vitest run"; do $c; done'
+refused 'for c in "pnpm lint" "pnpm test"; do echo "$c"; eval "$c"; done'
+refused 'for c in "pnpm lint" "pnpm test"; do bash -c "$c"; done'
+refused 'for c in lint test; do if ! pnpm $c; then exit 1; fi; done'
+refused 'for c in lint test; do out=$(pnpm $c 2>&1); echo "$out"; done'
+refused 'for t in unit e2e; do pnpm test:$t; done'
+refused 'for p in packages/api; do for c in lint test; do pnpm --dir $p $c; done; done'
+refused 'for d in test/unit test/agenda; do npx jest $d; done'
+refused 'for c in lint; do pnpm $c; done; for c in test; do pnpm $c; done'
+untouched 'for c in lint typecheck build; do pnpm $c; done'
+untouched 'for c in lint test; do echo "pnpm $c"; done'
+untouched 'for c in lint test; do pnpm $cmd; done'
+untouched 'for c in lint test:changed; do pnpm $c; done'
+untouched 'for f in test/unit/a.test.ts test/unit/comandas.test.ts; do npx jest $f; done'
+untouched 'for f in test/unit/*.test.ts; do npx jest $f; done'
+untouched 'for f in $(git diff --name-only); do npx jest $f; done'
+untouched 'for c in test; do echo $c; done; for c in lint; do pnpm $c; done'
+swapped 'for i in 1 2 3; do pnpm test; done' "--runner jest" "for i in 1 2 3; do "
+printf '#!/bin/bash\nif [ "$1" = full ]; then\n  for c in lint test; do pnpm $c; done\nfi\n' > "$REPO/scripts/loop.sh"
+untouched 'bash scripts/loop.sh quick' "$REPO" "a loop inside a project script, which may not be reached"
+
 touch "$REPO/.context/ship-run/T1/pr-created.txt"
 untouched "pnpm test" "$REPO" "the run already opened its PR"
 rm "$REPO/.context/ship-run/T1/pr-created.txt"
@@ -227,6 +263,7 @@ find "$REPO/.context/ship-run/T1" -type f -exec touch -t 202001010000 {} +
 untouched "pnpm test" "$REPO" "the run was abandoned long ago"
 rm -rf "$REPO/.context"
 untouched "pnpm test" "$REPO" "no run in this repository"
+untouched 'for c in lint test; do pnpm $c; done' "$REPO" "a loop with no run in this repository"
 
 wired="$SCRIPT_DIR/../hooks.json"
 if [ -f "$wired" ] && [ "$(json_find_all command "$wired" | grep -cF '/hooks/guard-full-suite.sh')" = 1 ]; then
