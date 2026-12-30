@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GUARD="$SCRIPT_DIR/../guard-full-suite.sh"
+. "$SCRIPT_DIR/../lib.sh"
+trap - ERR
+
+pass_count=0
+fail_count=0
+log_pass() { pass_count=$((pass_count + 1)); echo "PASS: $1"; }
+log_fail() { fail_count=$((fail_count + 1)); echo "FAIL: $1"; }
+
+REPO="$(mktemp -d)"
+REPO="$(cd "$REPO" && pwd -P)"
+trap 'rm -rf "$REPO"' EXIT
+mkdir -p "$REPO/.context/ship-run/T1" "$REPO/test/unit" "$REPO/packages/api" "$REPO/ship"
+touch "$REPO/.context/ship-run/T1/stack.md" "$REPO/test/unit/a.test.ts"
+printf '# Config\n\n- Test Framework: ./suite.sh\n' > "$REPO/ship/config.md"
+cat > "$REPO/package.json" <<'JSON'
+{"scripts":{"test":"jest","test:unit":"NODE_OPTIONS=--x jest --config jest.unit.js","validate":"pnpm lint && pnpm test","lint":"eslint .","test:changed":"jest --changedSince=$SHIP_BASE_REF","test:db":"docker compose up -d","test:e2e":"node run-e2e.js"}}
+JSON
+printf '{"name":"@x/api","scripts":{"test":"vitest run"}}\n' > "$REPO/packages/api/package.json"
+(cd "$REPO" && git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -qm x)
+
+json_escape() { sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' <<< "$1" | awk '{ printf "%s%s", (NR > 1 ? "\\n" : ""), $0 }'; }
+guard() {
+  printf '{"cwd":"%s","tool_name":"Bash","tool_input":{"command":"%s","description":"say \\"hi\\"","timeout":600000}}' \
+    "${2:-$REPO}" "$(json_escape "$1")" | env -u CLAUDE_PROJECT_DIR bash "$GUARD"
+}
+
+swapped() {
+  local cmd="$1" want="${2:-}" keep="${3:-}" out new
+  out="$(guard "$cmd")"
+  new="$(json_get .hookSpecificOutput.updatedInput.command <<< "$out")"
+  if grep -qF 'test-affected.sh' <<< "$new" && grep -qF -- "$want" <<< "$new" && grep -qF -- "$keep" <<< "$new" \
+    && bash -n <<< "$new" 2>/dev/null; then
+    log_pass "narrowed: $cmd"
+  else
+    log_fail "narrowed: $cmd (got: ${out:-unchanged})"
+  fi
+}
+untouched() {
+  local out
+  out="$(guard "$1" "${2:-$REPO}")"
+  if [ -z "$out" ]; then log_pass "untouched: ${3:-$1}"; else log_fail "untouched: ${3:-$1} (got: $out)"; fi
+}
+
+swapped "pnpm test" "--runner jest"
+swapped "npm test -- --coverage" "--runner jest"
+swapped "yarn test 2>&1 | tail -50" "--runner jest" "2>&1 | tail -50"
+swapped "pnpm test > /tmp/o.log 2>&1" "" "> /tmp/o.log 2>&1"
+swapped "cd packages/api && pnpm test" "--runner vitest" "cd packages/api && "
+swapped "pnpm --filter @x/api test" "packages/api"
+swapped "pnpm validate" "--runner jest" "pnpm lint && "
+swapped "pnpm test:unit" "jest --config jest.unit.js" "NODE_OPTIONS=--x"
+swapped "pnpm test:e2e"
+swapped "pnpm -r test" "--workspaces"
+swapped "turbo run test" "--workspaces"
+swapped "npx jest test/unit" "--runner jest"
+swapped "npx jest 'test/**/*.test.ts'" "--runner jest"
+swapped "CI=1 timeout 600 npx vitest run" "--runner vitest" "CI=1 timeout 600 "
+swapped "OUT=\$(pnpm test 2>&1)" "" "OUT=\$("
+swapped "bash -c \"pnpm lint && pnpm test\"" "--runner jest" "pnpm lint && "
+swapped "./suite.sh"
+swapped "python -m pytest -q" "python -m pytest -q"
+swapped "go test -race ./..." "go test -race"
+swapped "cargo test --release" "--runner cargo"
+swapped "./gradlew test" "--runner gradlew"
+swapped "bundle exec rspec" "bundle exec rspec"
+swapped "make test" "--runner make"
+swapped "$(printf 'echo start\npnpm test\necho end')" "" "echo end"
+
+untouched "pnpm test test/unit/a.test.ts"
+untouched "npx jest --runInBand test/unit/a.test.ts"
+untouched "npx jest user.service"
+untouched "npx jest --findRelatedTests src/a.ts"
+untouched "npx jest \$(git diff --name-only)"
+untouched "git diff --name-only | xargs npx jest"
+untouched "pnpm test:changed"
+untouched "pnpm test:db"
+untouched "pytest tests/test_a.py::test_x"
+untouched "go test ./pkg/foo"
+untouched "./gradlew test --tests Foo"
+untouched "pnpm install && pnpm lint"
+untouched "git commit -m \"run pnpm test; done\""
+untouched "echo pnpm test"
+untouched "$(printf 'cat > run.md <<EOF\npnpm test\nEOF')" "$REPO" "a heredoc body that mentions the suite"
+untouched "bash $SCRIPT_DIR/../test-affected.sh --runner jest -- jest"
+
+out="$(guard "pnpm test:unit && pnpm test")"
+new="$(json_get .hookSpecificOutput.updatedInput.command <<< "$out")"
+if [ "$(grep -o 'test-affected.sh' <<< "$new" | wc -l | tr -d ' ')" = 1 ]; then
+  log_pass "with a test:changed script, two layers in one command are answered once"
+else
+  log_fail "with a test:changed script, two layers in one command are answered once (got: $new)"
+fi
+
+out="$(guard "pnpm test")"
+if [ "$(json_get .hookSpecificOutput.updatedInput.timeout <<< "$out")" = 600000 ] \
+  && [ "$(json_get .hookSpecificOutput.updatedInput.description <<< "$out")" = 'say "hi"' ] \
+  && [ -z "$(json_get .hookSpecificOutput.permissionDecision <<< "$out")" ]; then
+  log_pass "the other inputs of the call survive and no permission is granted"
+else
+  log_fail "the other inputs of the call survive and no permission is granted (got: $out)"
+fi
+
+out="$(guard "turbo run lint test")"
+if [ "$(json_get .hookSpecificOutput.permissionDecision <<< "$out")" = deny ]; then
+  log_pass "a suite that cannot be separated from other tasks is refused"
+else
+  log_fail "a suite that cannot be separated from other tasks is refused (got: $out)"
+fi
+
+touch "$REPO/.context/ship-run/T1/pr-created.txt"
+untouched "pnpm test" "$REPO" "the run already opened its PR"
+rm "$REPO/.context/ship-run/T1/pr-created.txt"
+find "$REPO/.context/ship-run/T1" -type f -exec touch -t 202001010000 {} +
+untouched "pnpm test" "$REPO" "the run was abandoned long ago"
+rm -rf "$REPO/.context"
+untouched "pnpm test" "$REPO" "no run in this repository"
+
+wired="$SCRIPT_DIR/../hooks.json"
+if [ -f "$wired" ] && [ "$(json_find_all command "$wired" | grep -cF '/hooks/guard-full-suite.sh')" = 1 ]; then
+  log_pass "the guard is wired in the source hooks.json the build copies"
+else
+  log_fail "the guard is wired in the source hooks.json the build copies"
+fi
+
+echo ""
+echo "$pass_count passed, $fail_count failed"
+[ "$fail_count" -eq 0 ]
