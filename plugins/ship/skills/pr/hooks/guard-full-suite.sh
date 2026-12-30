@@ -16,7 +16,9 @@ set -euo pipefail
 # `validate` = lint + test keeps its lint, and so is a shell script of the
 # repository, whose other steps run as written. What names files, a pattern or a
 # "changed" flag is left alone, unless the words given as a pattern reach more
-# than WORD_LIMIT test files together. No permission decision is made here: the
+# than WORD_LIMIT test files together. A loop whose list is written in the command
+# is read with each item in place of the variable, and refused when one of them is
+# the suite: run apart, the same commands are narrowed. No permission decision is made here: the
 # rewritten command goes through the same approval the original would.
 #
 # A session with no run in progress is never touched, and neither is what the
@@ -291,11 +293,65 @@ script_file() {
   return 1
 }
 
+# loop_list <words...> → "<variable> TAB <item>" lines for a "for x in a b c".
+# An item the shell still has to expand is left out: its value is not known here.
+loop_list() {
+  local v
+  while [ $# -gt 0 ]; do
+    case "$1" in do|then|else|'{'|time) shift ;; *) break ;; esac
+  done
+  [ "${1:-}" = for ] && [ "${3:-}" = in ] || return 0
+  v="$2"; shift 3
+  printf '%s\t\n' "$v"
+  while [ $# -gt 0 ]; do
+    case "$1" in *[\*\?\[\$\`]*) ;; *) printf '%s\t%s\n' "$v" "$1" ;; esac
+    shift
+  done
+}
+
+# unrolled <text> <loops> → the text once per item of the loop variables it uses,
+# one per line; nothing when it uses none.
+unrolled() {
+  T="$1" L="$2" LC_ALL=C awk '
+    function put(t, v, item,   out, p) {
+      out = ""
+      while ((p = index(t, "$")) > 0) {
+        out = out substr(t, 1, p - 1); t = substr(t, p)
+        if (index(t, "${" v "}") == 1) { out = out item; t = substr(t, length(v) + 4) }
+        else if (index(t, "$" v) == 1 && substr(t, length(v) + 2, 1) !~ /[A-Za-z0-9_]/) { out = out item; t = substr(t, length(v) + 2) }
+        else { out = out "$"; t = substr(t, 2) }
+      }
+      return out t
+    }
+    BEGIN {
+      n = split(ENVIRON["L"], line, "\n"); have = 1; text[1] = ENVIRON["T"]
+      for (i = 1; i <= n; i++) {
+        p = index(line[i], "\t"); if (p == 0) continue
+        v = substr(line[i], 1, p - 1); item = substr(line[i], p + 1)
+        if (!(v in count)) { order[++vars] = v; count[v] = 0 }
+        if (item != "") items[v, ++count[v]] = item
+      }
+      for (k = 1; k <= vars; k++) {
+        v = order[k]
+        if (count[v] == 0 || put(text[1], v, "") == text[1]) continue
+        used = 1; made = 0
+        for (i = 1; i <= have; i++) {
+          t = text[i]; p = index(t, "eval \"$" v "\"")
+          if (p > 0) t = substr(t, 1, p - 1) substr(t, p + 6, length(v) + 1) substr(t, p + length(v) + 8)
+          for (j = 1; j <= count[v] && made < 200; j++) next_text[++made] = put(t, v, items[v, j])
+        }
+        have = made
+        for (i = 1; i <= have; i++) text[i] = next_text[i]
+      }
+      if (used) for (i = 1; i <= have; i++) print text[i]
+    }'
+}
+
 # rewrite <dir> <command> <depth> → RESULT; 0 unchanged · 1 rewritten · 2 cannot be rewritten
 rewrite() {
   local dir="$1" cmd="$2" depth="$3" out="" changed=0 line kind a b c
   local -a kinds=() flags=() texts=() first=() count=() words=() starts=() ends=()
-  local n=0 t=0 k rc
+  local n=0 t=0 k rc loops="" found
   while IFS= read -r line; do
     kind="${line%%$'\t'*}"; line="${line#*$'\t'}"
     a="${line%%$'\t'*}"; line="${line#*$'\t'}"
@@ -320,6 +376,18 @@ rewrite() {
         1) out="$out$RESULT"; changed=1; continue ;;
         2) return 2 ;;
       esac
+      found="$(loop_list "${SEG_W[@]}")"
+      if [ -n "$found" ]; then
+        loops="$(V="${found%%$'\t'*}" awk -F'\t' '$1 != ENVIRON["V"]' <<< "$loops")"$'\n'"$found"
+      elif [ -n "$loops" ] && [ "$IN_SCRIPT" -eq 0 ] && [ "$depth" -lt 6 ] && [[ "${texts[k]}" == *'$'* ]]; then
+        # In a script only the run knows whether the loop is reached.
+        found="$(unrolled "${texts[k]}" "$loops")"
+        found="${found//$NL/$'\n'}"
+        if [ -n "$found" ] && ! (rewrite "$dir" "${found//$TAB/$'\t'}" $((depth + 1))); then
+          REASON="a loop runs it through a variable; run each command of the loop by itself, without the loop"
+          return 2
+        fi
+      fi
     fi
     out="$out${texts[k]}"
   done
