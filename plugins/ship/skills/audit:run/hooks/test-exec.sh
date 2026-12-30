@@ -438,7 +438,11 @@ run_changed_suite() {
   local scratch="$1" base="$2"
   ( while sleep 60; do date +%s > "$scratch/full-suite-heartbeat.txt"; done ) >/dev/null 2>&1 &
   local beat=$!
-  SHIP_BASE_REF="$base" run_suite "$PKG" run test:changed
+  if pkg_script_exists test:changed; then
+    SHIP_BASE_REF="$base" run_suite "$PKG" run test:changed
+  else
+    SHIP_BASE_REF="$base" run_suite bash -c "$CHANGED_CMD"
+  fi
   kill "$beat" 2>/dev/null || true
   wait "$beat" 2>/dev/null || true
   return 0
@@ -840,10 +844,11 @@ main() {
       elif [ -f bun.lockb ] || [ -f bun.lock ]; then PKG=bun
       else PKG=npm; fi
     fi
-    if ! pkg_script_exists test:changed; then
+    CHANGED_CMD="$(field_from "$config" 'Test Changed')"
+    if ! pkg_script_exists test:changed && ! is_resolved "$CHANGED_CMD"; then
       {
         printf '# Test Failures\n\n## This project defines no `test:changed` script\n\n'
-        printf 'Nothing merges before the project has tested what the change touches, and which tests that is belongs to the project: add a `test:changed` script to package.json (jest --changedSince, vitest --changed, a Detox flow map). SHIP_BASE_REF holds the commit to measure against.\n'
+        printf 'Nothing merges before the project has tested what the change touches, and which tests that is belongs to the project: add a `test:changed` script to package.json (jest --changedSince, vitest --changed, a Detox flow map), or, on a stack without one, `- Test Changed: <command>` to ship/config.md. SHIP_BASE_REF holds the commit to measure against.\n'
       } > "$scratch/test-failures.md"
       printf '| test | #<RUN> | %s | - | fail | 0 | 0 | 0 | 0 | no test:changed script |\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$scratch/phase-status-test.md"
       exit 5
